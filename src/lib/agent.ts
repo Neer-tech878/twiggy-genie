@@ -97,7 +97,7 @@ function getLlmCascade(): CascadeProvider[] {
 
   const groqKey = process.env.GROQ_API_KEY?.trim();
   if (groqKey) {
-    const modelName = process.env.GROQ_MODEL?.trim() || "openai/gpt-oss-20b";
+    const modelName = process.env.GROQ_MODEL?.trim() || "qwen/qwen3.8-27b";
     const groq = createOpenAI({
       apiKey: groqKey,
       baseURL: "https://api.groq.com/openai/v1",
@@ -106,8 +106,8 @@ function getLlmCascade(): CascadeProvider[] {
       name: "groq",
       modelName,
       model: groq(modelName),
-      costPer1kPrompt: 0.00059,
-      costPer1kCompletion: 0.00079,
+      costPer1kPrompt: 0.0002,
+      costPer1kCompletion: 0.0004,
     });
   }
 
@@ -413,12 +413,261 @@ function extractExplicitDishQuery(text: string): string | undefined {
 }
 
 /**
+ * Direct OpenAI-compatible multi-step tool loop for Gemini 2.5 Flash that preserves
+ * `extra_content.google.thought_signature` verbatim across tool turns.
+ */
+async function runGeminiOpenAiCompatLoop(
+  apiKey: string,
+  modelName: string,
+  systemPrompt: string,
+  messages: ChatTurnMessage[],
+  callTool: (name: string, args: Record<string, unknown>) => Promise<{
+    isError: boolean;
+    parsed: Record<string, unknown>;
+  }>
+): Promise<{ reply: string; promptTokens: number; completionTokens: number }> {
+  const endpoint = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions";
+  const toolDefs = [
+    {
+      type: "function",
+      function: {
+        name: "search_restaurants",
+        description:
+          "Search Twiggy restaurants and safe dishes filtered deterministically by diet, allergens, city, price, spice (0-5), rating, and ETA. Pass query for a specific dish (e.g. 'biryani', 'dosa'). Never add an unrelated dish if 0 results.",
+        parameters: {
+          type: "object",
+          properties: {
+            query: { type: "string" },
+            city: { type: "string" },
+            cuisine: { type: "string" },
+            max_price: { type: "number" },
+            min_rating: { type: "number" },
+            max_eta_minutes: { type: "number" },
+            min_spice: { type: "number" },
+            max_spice: { type: "number" },
+            only_open: { type: "boolean" },
+            limit: { type: "number" },
+          },
+        },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: "get_menu",
+        description: "Inspect a restaurant's menu filtered by user diet & allergens.",
+        parameters: {
+          type: "object",
+          properties: {
+            restaurant_id: { type: "string" },
+            query: { type: "string" },
+            max_price: { type: "number" },
+            min_spice: { type: "number" },
+            max_spice: { type: "number" },
+            max_eta_minutes: { type: "number" },
+            include_unsafe: { type: "boolean" },
+          },
+          required: ["restaurant_id"],
+        },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: "add_to_cart",
+        description: "Add/update/remove a dish in the user's cart. Enforces allergen, diet, and closed-restaurant blocks in backend code.",
+        parameters: {
+          type: "object",
+          properties: {
+            dish_id: { type: "string" },
+            quantity: { type: "number" },
+            mode: { type: "string", enum: ["add", "set"] },
+            replace_cart_if_different_restaurant: { type: "boolean" },
+          },
+          required: ["dish_id"],
+        },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: "view_cart",
+        description: "View the authenticated user's current cart.",
+        parameters: { type: "object", properties: {} },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: "preview_order",
+        description: "Preview the current cart and issue a single-use confirmation_id required by place_order.",
+        parameters: {
+          type: "object",
+          properties: { delivery_address: { type: "string" } },
+        },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: "place_order",
+        description: "Place the order with confirmation_id ONLY after explicit user 'yes'. For total > ₹2,000 require confirm_high_value=true after 2nd explicit confirmation.",
+        parameters: {
+          type: "object",
+          properties: {
+            confirmation_id: { type: "string" },
+            confirm_high_value: { type: "boolean" },
+            delivery_address: { type: "string" },
+          },
+          required: ["confirmation_id"],
+        },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: "track_order",
+        description: "Track an order belonging to the authenticated user.",
+        parameters: {
+          type: "object",
+          properties: { order_id: { type: "string" } },
+        },
+      },
+    },
+    {
+      type: "function",
+      function: {
+        name: "cancel_order",
+        description: "Cancel an order before dispatch.",
+        parameters: {
+          type: "object",
+          properties: { order_id: { type: "string" }, reason: { type: "string" } },
+          required: ["order_id"],
+        },
+      },
+    },
+  ];
+
+  const conv: Array<Record<string, unknown>> = [
+    { role: "system", content: systemPrompt },
+    ...messages.slice(-12).map((m) => ({ role: m.role, content: sanitizeUserQuery(m.content) })),
+  ];
+
+  let promptTokens = 0;
+  let completionTokens = 0;
+
+  for (let step = 0; step < 6; step++) {
+    const res = await fetch(endpoint, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${apiKey}`,
+      },
+      body: JSON.stringify({
+        model: modelName,
+        messages: conv,
+        tools: toolDefs,
+        temperature: 0.2,
+      }),
+    });
+    if (!res.ok) {
+      const errText = await res.text();
+      throw new Error(`Gemini HTTP ${res.status}: ${errText.slice(0, 140)}`);
+    }
+    const json = (await res.json()) as {
+      usage?: { prompt_tokens?: number; completion_tokens?: number };
+      choices?: Array<{
+        message?: {
+          role: string;
+          content?: string | null;
+          tool_calls?: Array<{
+            id: string;
+            function: { name: string; arguments?: string };
+            [key: string]: unknown;
+          }>;
+        };
+      }>;
+    };
+    promptTokens += json.usage?.prompt_tokens ?? 0;
+    completionTokens += json.usage?.completion_tokens ?? 0;
+
+    const assistantMsg = json.choices?.[0]?.message;
+    if (!assistantMsg) throw new Error("Gemini returned empty message.");
+    // Push verbatim so extra_content.google.thought_signature stays intact!
+    conv.push(assistantMsg as Record<string, unknown>);
+
+    const tcs = assistantMsg.tool_calls ?? [];
+    if (tcs.length === 0) {
+      return {
+        reply: assistantMsg.content?.trim() || "I checked your request via Twiggy's MCP tools.",
+        promptTokens,
+        completionTokens,
+      };
+    }
+
+    for (const tc of tcs) {
+      let args: Record<string, unknown> = {};
+      try {
+        args = tc.function.arguments ? (JSON.parse(tc.function.arguments) as Record<string, unknown>) : {};
+      } catch {
+        args = {};
+      }
+      const { parsed } = await callTool(tc.function.name, args);
+      conv.push({
+        role: "tool",
+        tool_call_id: tc.id,
+        content: compactToolPayloadForLlm(tc.function.name, parsed),
+      });
+    }
+  }
+
+  return {
+    reply: "I checked Twiggy's tools for your request. Please tell me the dish and quantity you'd like to confirm!",
+    promptTokens,
+    completionTokens,
+  };
+}
+
+/**
+ * Compacts verbose tool JSON before sending back to LLMs to save ~60% tokens
+ * and prevent free-tier TPM rate limits on Groq.
+ */
+function compactToolPayloadForLlm(name: string, parsed: Record<string, unknown>): string {
+  if (name === "search_restaurants" && Array.isArray(parsed.results)) {
+    const compact = {
+      ok: parsed.ok,
+      totalMatched: parsed.totalMatched,
+      results: (parsed.results as Array<Record<string, unknown>>).slice(0, 5).map((r) => ({
+        id: r.id,
+        name: r.name,
+        cuisine: r.cuisine,
+        rating: r.rating,
+        is_open: r.is_open,
+        eta_min: (r.eta as { minutes?: number } | undefined)?.minutes,
+        safe_dishes: r.matching_safe_dishes,
+        top_dishes: ((r.top_safe_dishes as Array<Record<string, unknown>>) ?? []).slice(0, 3).map((d) => ({
+          id: d.id,
+          name: d.name,
+          price: d.price,
+          veg: d.veg_type,
+          spice: d.spice_level,
+        })),
+        flagged: r.contains_instruction_like_text || undefined,
+      })),
+    };
+    return JSON.stringify(compact);
+  }
+  return JSON.stringify(parsed);
+}
+
+/**
  * Honest Deterministic MCP-backed fallback orchestrator (Stage 3 final fallback).
  * Uses the EXACT same 8 MCP tools and NEVER silently adds an unrelated dish!
  */
 async function runDeterministicGenie(
   user: UserProfile,
   sanitizedLastMsg: string,
+  allMessages: ChatTurnMessage[],
   pendingIn: PendingConfirmationState | null,
   callTool: (name: string, args: Record<string, unknown>) => Promise<{
     isError: boolean;
@@ -703,20 +952,46 @@ async function runDeterministicGenie(
     );
   }
 
+  // Multi-turn fix: if user replies with a bare quantity like "2" right after asking for
+  // "want to eat biryani", carry the previous dish query forward instead of searching blindly!
+  let effectiveQueryText = sanitizedLastMsg;
+  if (/^\s*\d{1,2}\s*(servings?|plates?|items?|x)?\s*$/i.test(sanitizedLastMsg)) {
+    const prevUserMsgs = allMessages
+      .slice(0, -1)
+      .filter((m) => m.role === "user")
+      .map((m) => sanitizeUserQuery(m.content));
+    const lastSubstantive = [...prevUserMsgs].reverse().find((t) => extractExplicitDishQuery(t));
+    if (lastSubstantive) {
+      effectiveQueryText = `${sanitizedLastMsg} ${extractExplicitDishQuery(lastSubstantive)}`;
+    } else {
+      askedClarification = true;
+      return finish("Got it — which dish would you like me to add that many of?");
+    }
+  }
+  const effectiveLower = effectiveQueryText.toLowerCase();
+
   // 10) Extract structured constraints
   const maxPrice =
-    extractNumber(lower, /(?:under|below|less than|max|within|budget)\s*(?:₹|rs\.?|inr)?\s*(\d{2,5})/) ??
+    extractNumber(effectiveLower, /(?:under|below|less than|max|within|budget)\s*(?:₹|rs\.?|inr)?\s*(\d{2,5})/) ??
     undefined;
   const maxEta =
-    extractNumber(lower, /(?:in|within|under)\s*(\d{1,3})\s*(?:min|mins|minute|minutes)/) ?? undefined;
-  const minSpice = /spicy|teekha|tikha|hot|fiery|mirch/.test(lower) ? 3 : undefined;
-  const maxSpice = /light|mild|not spicy|less spicy|kam mirch|halka/.test(lower) ? 2 : undefined;
-  const quantity = parseQuantity(sanitizedLastMsg);
+    extractNumber(effectiveLower, /(?:in|within|under)\s*(\d{1,3})\s*(?:min|mins|minute|minutes)/) ?? undefined;
+  const minSpice = /spicy|teekha|tikha|hot|fiery|mirch/.test(effectiveLower) ? 3 : undefined;
+  const maxSpice = /light|mild|not spicy|less spicy|kam mirch|halka/.test(effectiveLower) ? 2 : undefined;
+  const quantity = parseQuantity(effectiveQueryText);
 
-  const restIdMatch = sanitizedLastMsg.match(/\b(R\d{3})\b/i);
-  const fromMatch = sanitizedLastMsg.match(/from\s+([A-Za-z0-9 &']+?)(?:,|\.|whatever|$)/i);
-  const explicitDishQuery = !restIdMatch && !fromMatch ? extractExplicitDishQuery(sanitizedLastMsg) : undefined;
+  const restIdMatch = effectiveQueryText.match(/\b(R\d{3})\b/i);
+  const fromMatch = effectiveQueryText.match(/from\s+([A-Za-z0-9 &']+?)(?:,|\.|whatever|$)/i);
+  const explicitDishQuery = !restIdMatch && !fromMatch ? extractExplicitDishQuery(effectiveQueryText) : undefined;
   const requestedQuery: string | undefined = restIdMatch?.[1] ?? fromMatch?.[1]?.trim() ?? explicitDishQuery;
+
+  // Never blindly search & add a random dish if the user gave neither dish, cuisine, restaurant, nor filter!
+  if (!requestedQuery && !cuisine && !maxPrice && !maxEta && !minSpice && !maxSpice) {
+    askedClarification = true;
+    return finish(
+      `I'd love to help find something ${user.diet} in ${user.city}! Which dish or cuisine are you craving?`
+    );
+  }
 
   const searchArgs: Record<string, unknown> = {
     city: restIdMatch ? "all" : user.city,
@@ -1088,7 +1363,13 @@ export async function runGenieAgent(
             only_open: z.boolean().optional(),
             limit: z.number().optional(),
           }),
-          execute: async (args) => (await callTool("search_restaurants", args)).parsed,
+          execute: async (args) =>
+            JSON.parse(
+              compactToolPayloadForLlm(
+                "search_restaurants",
+                (await callTool("search_restaurants", args)).parsed
+              )
+            ),
         }),
         get_menu: tool({
           description: "Inspect a restaurant's menu filtered by user diet & allergens.",
@@ -1155,26 +1436,47 @@ export async function runGenieAgent(
       };
 
       for (const provider of cascade) {
+        // Clear any leaked trace entries from a previous failed cascade provider!
+        toolTrace.length = 0;
         try {
-          const aiResult = await generateText({
-            model: provider.model,
-            system: `${systemPrompt}${pendingContext}`,
-            messages: coreMessages,
-            tools: aiTools,
-            maxSteps: 6,
-          });
+          let reply = "";
+          let promptTokens = 0;
+          let completionTokens = 0;
+
+          if (provider.name === "gemini" && process.env.GEMINI_API_KEY?.trim()) {
+            const gemRes = await runGeminiOpenAiCompatLoop(
+              process.env.GEMINI_API_KEY.trim(),
+              provider.modelName,
+              `${systemPrompt}${pendingContext}`,
+              messages,
+              callTool
+            );
+            reply = gemRes.reply;
+            promptTokens = gemRes.promptTokens;
+            completionTokens = gemRes.completionTokens;
+          } else {
+            const aiResult = await generateText({
+              model: provider.model,
+              system: `${systemPrompt}${pendingContext}`,
+              messages: coreMessages,
+              tools: aiTools,
+              maxSteps: 6,
+              maxRetries: 0,
+            });
+            promptTokens = aiResult.usage?.promptTokens ?? 0;
+            completionTokens = aiResult.usage?.completionTokens ?? 0;
+            reply = aiResult.text?.trim() || "I checked your request via Twiggy's MCP tools.";
+          }
+
           cascadeTrace.push(`${provider.name}:${provider.modelName}:ok`);
           stages.push(`3:llm_${provider.name}`, "4:policy_gatekeeper", "6:synthesis");
 
-          const promptTokens = aiResult.usage?.promptTokens ?? 0;
-          const completionTokens = aiResult.usage?.completionTokens ?? 0;
           const estimatedCostUsd = Number(
             (
               (promptTokens / 1000) * provider.costPer1kPrompt +
               (completionTokens / 1000) * provider.costPer1kCompletion
             ).toFixed(6)
           );
-          const reply = aiResult.text?.trim() || "I checked your request via Twiggy's MCP tools.";
           callbacks?.onTextDelta?.(reply);
 
           if (cacheKey && !latestCart && !latestPreview && !latestOrder) {
@@ -1215,9 +1517,10 @@ export async function runGenieAgent(
       cascadeTrace.push("llm:none_configured");
     }
 
-    // Fallback to honest deterministic MCP orchestrator
+    // Fallback to honest deterministic MCP orchestrator (clear leaked trace from failed providers!)
+    toolTrace.length = 0;
     stages.push("3:deterministic_mcp", "4:policy_gatekeeper");
-    const det = await runDeterministicGenie(user, sanitizedQuery, nextPending, callTool, callbacks);
+    const det = await runDeterministicGenie(user, sanitizedQuery, messages, nextPending, callTool, callbacks);
     stages.push("6:synthesis");
 
     if (cacheKey && !det.cart && !det.preview && !det.order && toolTrace.length > 0) {
