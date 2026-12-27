@@ -152,9 +152,17 @@ function createBackend(): Backend {
     return { kind: "pglite", pglite: new PGlite() };
   }
 
-  const dataDir = path.join(process.cwd(), ".data", "pglite");
-  fs.mkdirSync(dataDir, { recursive: true });
-  return { kind: "pglite", pglite: new PGlite(dataDir) };
+  // On read-only serverless runtimes (e.g. Vercel before DATABASE_URL is connected),
+  // fall back to /tmp so health checks and quick previews don't crash with EROFS.
+  // Production MUST set DATABASE_URL (free Neon/Supabase Postgres) for cross-instance persistence.
+  const baseDir = process.env.VERCEL ? "/tmp" : path.join(process.cwd(), ".data");
+  const dataDir = path.join(baseDir, "pglite");
+  try {
+    fs.mkdirSync(dataDir, { recursive: true });
+    return { kind: "pglite", pglite: new PGlite(dataDir) };
+  } catch {
+    return { kind: "pglite", pglite: new PGlite() };
+  }
 }
 
 async function rawQuery<T>(
