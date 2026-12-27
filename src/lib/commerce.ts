@@ -305,8 +305,20 @@ export async function searchRestaurants(
     const eta = estimateEta(r, avgPrep, user);
     if (typeof input.maxEtaMinutes === "number" && eta.minutes > input.maxEtaMinutes) continue;
 
+    // For dish keyword searches, ONLY count dishes whose NAME actually matches the query
+    // so "want biryani" never returns Rasmalai from "Biryani Express 31"!
+    const dishNameDirectMatches = safeDishes.filter(
+      (d) =>
+        queryLower &&
+        (d.name.toLowerCase().includes(queryLower) ||
+          (queryTokens.length > 0 &&
+            queryTokens.some((tok) => d.name.toLowerCase().includes(tok))))
+    );
+    const effectiveDishes =
+      queryLower && dishNameDirectMatches.length > 0 ? dishNameDirectMatches : safeDishes;
+
     // Sort top safe dishes by relevance to query tokens, then rating desc, price asc
-    safeDishes.sort((a, b) => {
+    effectiveDishes.sort((a, b) => {
       const aHit = queryLower && a.name.toLowerCase().includes(queryLower) ? 1 : 0;
       const bHit = queryLower && b.name.toLowerCase().includes(queryLower) ? 1 : 0;
       if (aHit !== bHit) return bHit - aHit;
@@ -326,9 +338,9 @@ export async function searchRestaurants(
       open_hours: r.openHours,
       price_band: r.priceBand,
       eta,
-      matching_safe_dishes: safeDishes.length,
-      min_safe_dish_price: safeDishes.length ? Math.min(...safeDishes.map((d) => d.price)) : null,
-      top_safe_dishes: safeDishes.slice(0, 3).map((d) => ({
+      matching_safe_dishes: effectiveDishes.length,
+      min_safe_dish_price: effectiveDishes.length ? Math.min(...effectiveDishes.map((d) => d.price)) : null,
+      top_safe_dishes: effectiveDishes.slice(0, 3).map((d) => ({
         id: d.id,
         name: d.name,
         price: d.price,
@@ -351,10 +363,13 @@ export async function searchRestaurants(
     });
   }
 
-  // Open restaurants first, then exact query match, rating desc, ETA asc
+  // Open restaurants first, then DISH-NAME direct match, then restaurant name match, rating desc, ETA asc
   matches.sort((a, b) => {
     if (a.is_open !== b.is_open) return a.is_open ? -1 : 1;
     if (queryLower) {
+      const aDish = a.top_safe_dishes.some((d) => d.name.toLowerCase().includes(queryLower)) ? 1 : 0;
+      const bDish = b.top_safe_dishes.some((d) => d.name.toLowerCase().includes(queryLower)) ? 1 : 0;
+      if (aDish !== bDish) return bDish - aDish;
       const aName = a.name.toLowerCase().includes(queryLower) ? 1 : 0;
       const bName = b.name.toLowerCase().includes(queryLower) ? 1 : 0;
       if (aName !== bName) return bName - aName;

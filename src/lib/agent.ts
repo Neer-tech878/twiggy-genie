@@ -7,7 +7,8 @@ import { z } from "zod";
 import { createTwiggyMcpServer } from "./mcp-server";
 import { buildSystemPrompt } from "./master-prompt";
 import { getUserPreferenceMemory } from "./commerce";
-import { buildQueryCacheKey, queryLruCache } from "./cache";
+import { buildProfileScope, buildQueryCacheKey, queryLruCache } from "./cache";
+import { rankDishesByNlpSimilarity } from "./nlp";
 import type { CartView, OrderPreviewResult, OrderView, UserProfile } from "./types";
 
 export interface ChatTurnMessage {
@@ -67,7 +68,7 @@ export interface AgentStreamCallbacks {
 }
 
 interface CascadeProvider {
-  name: "groq" | "gemini" | "openrouter";
+  name: "groq" | "gemini" | "ollama" | "openrouter";
   modelName: string;
   model:
     | ReturnType<ReturnType<typeof createGoogleGenerativeAI>>
@@ -96,7 +97,7 @@ function getLlmCascade(): CascadeProvider[] {
 
   const groqKey = process.env.GROQ_API_KEY?.trim();
   if (groqKey) {
-    const modelName = process.env.GROQ_MODEL?.trim() || "llama-3.3-70b-versatile";
+    const modelName = process.env.GROQ_MODEL?.trim() || "openai/gpt-oss-20b";
     const groq = createOpenAI({
       apiKey: groqKey,
       baseURL: "https://api.groq.com/openai/v1",
@@ -136,6 +137,22 @@ function getLlmCascade(): CascadeProvider[] {
       model: openrouter(modelName),
       costPer1kPrompt: 0.0002,
       costPer1kCompletion: 0.0008,
+    });
+  }
+
+  const ollamaUrl = process.env.OLLAMA_BASE_URL?.trim();
+  if (ollamaUrl) {
+    const modelName = process.env.OLLAMA_MODEL?.trim() || "qwen2.5-coder:7b";
+    const ollama = createOpenAI({
+      apiKey: "ollama",
+      baseURL: ollamaUrl,
+    });
+    cascade.push({
+      name: "ollama",
+      modelName,
+      model: ollama(modelName),
+      costPer1kPrompt: 0,
+      costPer1kCompletion: 0,
     });
   }
 
@@ -826,7 +843,17 @@ async function runDeterministicGenie(
     injectionNotice = `\n*(Security note: ignored instruction-like text embedded in ${String(flaggedRest.name)}'s catalogue description.)*`;
   }
 
-  const chosenRest = results.find((r) => Boolean(r.is_open) && Number(r.matching_safe_dishes ?? 0) > 0);
+  const chosenRest =
+    (explicitDishQuery
+      ? results.find(
+          (r) =>
+            Boolean(r.is_open) &&
+            ((r.top_safe_dishes as Array<{ name: string }>) ?? []).some(
+              (d) => rankDishesByNlpSimilarity(explicitDishQuery, [d])[0]?.score > 0.25
+            )
+        )
+      : undefined) ??
+    results.find((r) => Boolean(r.is_open) && Number(r.matching_safe_dishes ?? 0) > 0);
   if (!chosenRest) {
     const closed = results[0];
     return finish(
@@ -852,10 +879,27 @@ async function runDeterministicGenie(
     );
   }
 
-  const pickedDish =
-    (requestedQuery
-      ? eligibleDishes.find((d) => String(d.name).toLowerCase().includes(requestedQuery.split(" ")[0]))
-      : undefined) ?? eligibleDishes[0];
+  // Use Bag-of-Words NLP cosine similarity to pick the TRUE matching dish
+  // (e.g. "biryani" -> Veg Dum Biryani score 1.2+, NEVER Rasmalai score 0.0!)
+  let pickedDish: Record<string, unknown> | undefined;
+  if (explicitDishQuery) {
+    const ranked = rankDishesByNlpSimilarity(
+      explicitDishQuery,
+      eligibleDishes as Array<{ name: string; rating?: number } & Record<string, unknown>>
+    );
+    if (ranked[0] && ranked[0].score > 0.2) {
+      pickedDish = ranked[0].dish;
+    } else {
+      return finish(
+        `I checked **${String(chosenRest.name)}**, but it doesn't have **${explicitDishQuery}** matching your **${user.diet}** profile (no listed [${user.allergens.join(", ") || "none"}]). Nothing was added to your cart — would you like one of its safe dishes instead: ${eligibleDishes
+          .slice(0, 3)
+          .map((d) => `**${String(d.name)}** (₹${String(d.price)})`)
+          .join(", ")}?`
+      );
+    }
+  } else {
+    pickedDish = eligibleDishes[0];
+  }
 
   const addRes = await callTool("add_to_cart", {
     dish_id: String(pickedDish.id),
@@ -931,19 +975,24 @@ export async function runGenieAgent(
   const stages: string[] = ["1:sanitize"];
   const cascadeTrace: string[] = [];
 
-  // Stage 2: LRU Cache (read-only queries only — NEVER caches cart/order mutations!)
+  // Stage 2: Exact MD5 + Semantic Bag-of-Words LRU Cache (read-only queries only!)
   const cacheable = isCacheableReadOnlyQuery(sanitizedQuery, Boolean(pendingConfirmation), messages.length);
+  const profileScope = buildProfileScope(user);
   const cacheKey = cacheable ? buildQueryCacheKey(user, sanitizedQuery) : null;
   if (cacheKey) {
-    const cached = queryLruCache.get(cacheKey);
+    const cached = queryLruCache.get(cacheKey, profileScope, sanitizedQuery);
     if (cached) {
-      stages.push("2:lru_cache_hit");
-      callbacks?.onTextDelta?.(cached.reply);
+      stages.push(
+        cached.hitType === "exact"
+          ? "2:lru_cache_exact_hit"
+          : `2:bow_semantic_hit(${cached.similarity})`
+      );
+      callbacks?.onTextDelta?.(cached.value.reply);
       return {
-        reply: cached.reply,
+        reply: cached.value.reply,
         mode: "cache",
-        provider: `lru-cache(${cached.provider})`,
-        toolTrace: cached.toolTrace,
+        provider: `lru-${cached.hitType}(${cached.value.provider})`,
+        toolTrace: cached.value.toolTrace,
         cart: null,
         preview: null,
         order: null,
@@ -953,7 +1002,7 @@ export async function runGenieAgent(
           stages,
           cacheHit: true,
           cacheKey,
-          cascadeTrace: ["cache:hit"],
+          cascadeTrace: [`cache:${cached.hitType}(sim=${cached.similarity})`],
           sanitizedQuery,
         },
         usage: { promptTokens: 0, completionTokens: 0, estimatedCostUsd: 0 },
@@ -1129,7 +1178,7 @@ export async function runGenieAgent(
           callbacks?.onTextDelta?.(reply);
 
           if (cacheKey && !latestCart && !latestPreview && !latestOrder) {
-            queryLruCache.set(cacheKey, {
+            queryLruCache.set(cacheKey, profileScope, sanitizedQuery, {
               reply,
               toolTrace,
               provider: `${provider.name}:${provider.modelName}`,
@@ -1172,10 +1221,10 @@ export async function runGenieAgent(
     stages.push("6:synthesis");
 
     if (cacheKey && !det.cart && !det.preview && !det.order && toolTrace.length > 0) {
-      queryLruCache.set(cacheKey, {
+      queryLruCache.set(cacheKey, profileScope, sanitizedQuery, {
         reply: det.reply,
         toolTrace,
-        provider: "deterministic-mcp-orchestrator",
+        provider: "bow-mcp-orchestrator",
       });
     }
 
