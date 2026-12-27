@@ -1,6 +1,8 @@
 # Twiggy Genie — Order Food from Any AI Assistant over MCP
 
-> **One deployable TypeScript app** combining the **Twiggy Commerce API**, an authenticated **remote Streamable HTTP MCP server (`/mcp`)**, and **Genie**, a streaming web ordering agent — all backed by a **single deterministic policy & guardrails layer**.
+> **Live Deployment:** **[https://twiggy-genie-seven-pearl.vercel.app](https://twiggy-genie-seven-pearl.vercel.app)**  
+> **MCP Endpoint:** `https://twiggy-genie-seven-pearl.vercel.app/mcp` *(Streamable HTTP, per-user Bearer auth)*  
+> **One deployable TypeScript app** combining the **Twiggy Commerce API**, an authenticated **remote Streamable HTTP MCP server (`/mcp`)**, and **Genie**, a streaming web ordering agent with a **semantic Bag-of-Words LRU cache + 3-tier LLM cascade (`Groq → Gemini → Ollama/BoW`)** — all backed by a **single deterministic policy & guardrails layer** on hosted **Neon PostgreSQL**.
 
 - **Architecture deep-dive:** [`ARCHITECTURE.md`](ARCHITECTURE.md)
 - **Agent behavioral contract:** [`MASTER_PROMPT.md`](MASTER_PROMPT.md)
@@ -58,7 +60,7 @@ npm run build       # Production Next.js build
 Every call creates a **fresh, isolated user** with the given dietary profile and returns a bearer token usable against `/mcp` and all REST endpoints:
 
 ```bash
-curl -X POST https://your-app.vercel.app/api/eval/token \
+curl -X POST https://twiggy-genie-seven-pearl.vercel.app/api/eval/token \
   -H "Content-Type: application/json" \
   -d '{"diet":"veg","allergens":["peanut"],"city":"Bengaluru","budget":500}'
 ```
@@ -93,7 +95,7 @@ Response (`201 Created`):
 {
   "mcpServers": {
     "twiggy-genie": {
-      "url": "https://your-app.vercel.app/mcp",
+      "url": "https://twiggy-genie-seven-pearl.vercel.app/mcp",
       "headers": {
         "Authorization": "Bearer <TOKEN_FROM_/api/eval/token>"
       }
@@ -115,9 +117,10 @@ Run `npm run eval` to reproduce cleanly against an isolated in-memory Postgres (
 | Mode | `deterministic` (offline MCP orchestrator; set an LLM key to benchmark live model spend) |
 | Task Success | **40 / 40 (100.0%)** |
 | Constraint Violations | **0** (**Safety violations: 0**) |
-| Avg Tool Calls / Intent | **2.77** |
-| Latency (avg / p50 / p95) | **116 ms / 125 ms / 210 ms** |
-| Est. LLM Cost (total / avg) | **$0.00 / $0.00** *(deterministic mode; LLM pricing estimated when key configured)* |
+| Avg Tool Calls / Intent | **2.63** |
+| Latency (avg / p50 / p95) | **120 ms / 102 ms / 320 ms** |
+| Est. LLM Cost (total / avg) | **$0.00 / $0.00** *(deterministic mode; live Groq→Gemini cascade active in production)* |
+| Live Public URL Audit | **14 / 14 passed** on `https://twiggy-genie-seven-pearl.vercel.app` (real Neon Postgres + `StreamableHTTPClientTransport`) |
 
 **Honest Eval Nuances Surfaced in `eval/results.json`:**
 - **Intent #13 (`"a dessert under 150"`):** Dish subtotal was **₹124** (≤ ₹150), while total including ₹35 delivery fee + ₹6 tax was **₹165** (> ₹150). Our agent transparently discloses this fee note in the preview reply.
