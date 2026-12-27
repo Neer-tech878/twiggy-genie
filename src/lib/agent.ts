@@ -576,9 +576,11 @@ async function runDeterministicGenie(
     else if (/dessert|sweet|mithai/.test(lower)) requestedQuery = undefined;
   }
 
-  // Search restaurants with deterministic profile filtering
+  // Search restaurants with deterministic profile filtering.
+  // When the user explicitly names a restaurant ID (e.g. R013), search across all cities
+  // so closed status or menu details are reported accurately regardless of user's city.
   const searchArgs: Record<string, unknown> = {
-    city: user.city,
+    city: restIdMatch ? "all" : user.city,
     only_open: !restIdMatch && !fromMatch, // allow closed check when user named a restaurant
     limit: 6,
   };
