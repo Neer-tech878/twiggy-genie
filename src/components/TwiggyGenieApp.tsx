@@ -37,15 +37,20 @@ import type {
   OrderView,
   UserProfile,
 } from "@/lib/types";
-import type { PendingConfirmationState, ToolTraceEntry } from "@/lib/agent";
+import type {
+  PendingConfirmationState,
+  PipelineTelemetry,
+  ToolTraceEntry,
+} from "@/lib/agent";
 
 interface ChatMessage {
   id: string;
   role: "user" | "assistant";
   content: string;
   toolTrace?: ToolTraceEntry[];
-  mode?: "llm" | "deterministic";
+  mode?: "llm" | "deterministic" | "cache";
   provider?: string;
+  pipeline?: PipelineTelemetry;
   latencyMs?: number;
   preview?: OrderPreviewResult | null;
   order?: OrderView | null;
@@ -535,8 +540,9 @@ export default function TwiggyGenieApp() {
             } else if (evt === "done") {
               const donePayload = payload as {
                 reply: string;
-                mode: "llm" | "deterministic";
+                mode: "llm" | "deterministic" | "cache";
                 provider: string;
+                pipeline?: PipelineTelemetry;
                 toolTrace: ToolTraceEntry[];
                 cart: CartView | null;
                 preview: OrderPreviewResult | null;
@@ -551,6 +557,7 @@ export default function TwiggyGenieApp() {
                 toolTrace: donePayload.toolTrace,
                 mode: donePayload.mode,
                 provider: donePayload.provider,
+                pipeline: donePayload.pipeline,
                 latencyMs: donePayload.latencyMs,
                 preview: donePayload.preview,
                 order: donePayload.order,
@@ -988,10 +995,27 @@ export default function TwiggyGenieApp() {
                   {msg.role === "assistant" ? (
                     <div className="rounded-2xl rounded-bl-sm border border-[var(--border)] bg-[var(--bg)] px-4 py-3 text-sm leading-relaxed space-y-1">
                       {renderBoldMarkdown(msg.content)}
-                      <div className="pt-2 flex flex-wrap items-center gap-2 text-[10.5px] text-[var(--ink-muted)]">
+                      <div className="pt-2 flex flex-wrap items-center gap-1.5 text-[10.5px] text-[var(--ink-muted)]">
                         {msg.mode && (
-                          <span className="rounded-full bg-white border border-[var(--border)] px-2 py-0.5">
-                            {msg.mode === "llm" ? msg.provider : "deterministic MCP mode"}
+                          <span
+                            className={`rounded-full border px-2 py-0.5 font-medium ${
+                              msg.mode === "cache"
+                                ? "bg-sky-50 border-sky-200 text-sky-700"
+                                : msg.mode === "llm"
+                                  ? "bg-emerald-50 border-emerald-200 text-emerald-700"
+                                  : "bg-white border-[var(--border)]"
+                            }`}
+                          >
+                            {msg.mode === "cache"
+                              ? "LRU Cache Hit · 0 tokens"
+                              : msg.mode === "llm"
+                                ? msg.provider
+                                : "deterministic fallback (no LLM key)"}
+                          </span>
+                        )}
+                        {msg.pipeline?.stages && msg.pipeline.stages.length > 0 && (
+                          <span className="rounded-full bg-white border border-[var(--border)] px-2 py-0.5 font-mono text-[9.5px]">
+                            {msg.pipeline.stages.join(" → ")}
                           </span>
                         )}
                         {typeof msg.latencyMs === "number" && <span>{msg.latencyMs} ms</span>}

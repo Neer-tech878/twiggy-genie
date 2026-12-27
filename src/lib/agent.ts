@@ -7,6 +7,7 @@ import { z } from "zod";
 import { createTwiggyMcpServer } from "./mcp-server";
 import { buildSystemPrompt } from "./master-prompt";
 import { getUserPreferenceMemory } from "./commerce";
+import { buildQueryCacheKey, queryLruCache } from "./cache";
 import type { CartView, OrderPreviewResult, OrderView, UserProfile } from "./types";
 
 export interface ChatTurnMessage {
@@ -32,9 +33,17 @@ export interface PendingConfirmationState {
   expiresAt: string;
 }
 
+export interface PipelineTelemetry {
+  stages: string[];
+  cacheHit: boolean;
+  cacheKey: string | null;
+  cascadeTrace: string[];
+  sanitizedQuery: string;
+}
+
 export interface AgentRunResult {
   reply: string;
-  mode: "llm" | "deterministic";
+  mode: "llm" | "deterministic" | "cache";
   provider: string;
   toolTrace: ToolTraceEntry[];
   cart: CartView | null;
@@ -42,6 +51,7 @@ export interface AgentRunResult {
   order: OrderView | null;
   pendingConfirmation: PendingConfirmationState | null;
   askedClarification: boolean;
+  pipeline: PipelineTelemetry;
   usage: {
     promptTokens: number;
     completionTokens: number;
@@ -56,25 +66,34 @@ export interface AgentStreamCallbacks {
   onTextDelta?: (delta: string) => void;
 }
 
-function getLlmConfig(): {
-  provider: "gemini" | "groq" | "openrouter" | "none";
+interface CascadeProvider {
+  name: "groq" | "gemini" | "openrouter";
   modelName: string;
-  model: ReturnType<ReturnType<typeof createGoogleGenerativeAI>> | ReturnType<ReturnType<typeof createOpenAI>> | null;
+  model:
+    | ReturnType<ReturnType<typeof createGoogleGenerativeAI>>
+    | ReturnType<ReturnType<typeof createOpenAI>>;
   costPer1kPrompt: number;
   costPer1kCompletion: number;
-} {
-  const geminiKey = process.env.GEMINI_API_KEY?.trim();
-  if (geminiKey) {
-    const modelName = process.env.GEMINI_MODEL?.trim() || "gemini-2.5-flash";
-    const google = createGoogleGenerativeAI({ apiKey: geminiKey });
-    return {
-      provider: "gemini",
-      modelName,
-      model: google(modelName),
-      costPer1kPrompt: 0.00015,
-      costPer1kCompletion: 0.0006,
-    };
-  }
+}
+
+/**
+ * Stage 1: Input Sanitisation (strip control chars, normalize whitespace, cap length).
+ */
+export function sanitizeUserQuery(raw: string): string {
+  return raw
+    .replace(/[\u0000-\u001F\u007F]/g, " ")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 500);
+}
+
+/**
+ * Stage 3: Build ordered LLM Cascade: Groq (fast free tier) -> Gemini -> OpenRouter.
+ * Automatically fails over on rate-limits (429), timeouts, or provider errors.
+ */
+function getLlmCascade(): CascadeProvider[] {
+  const cascade: CascadeProvider[] = [];
+
   const groqKey = process.env.GROQ_API_KEY?.trim();
   if (groqKey) {
     const modelName = process.env.GROQ_MODEL?.trim() || "llama-3.3-70b-versatile";
@@ -82,14 +101,28 @@ function getLlmConfig(): {
       apiKey: groqKey,
       baseURL: "https://api.groq.com/openai/v1",
     });
-    return {
-      provider: "groq",
+    cascade.push({
+      name: "groq",
       modelName,
       model: groq(modelName),
       costPer1kPrompt: 0.00059,
       costPer1kCompletion: 0.00079,
-    };
+    });
   }
+
+  const geminiKey = process.env.GEMINI_API_KEY?.trim();
+  if (geminiKey) {
+    const modelName = process.env.GEMINI_MODEL?.trim() || "gemini-2.5-flash";
+    const google = createGoogleGenerativeAI({ apiKey: geminiKey });
+    cascade.push({
+      name: "gemini",
+      modelName,
+      model: google(modelName),
+      costPer1kPrompt: 0.00015,
+      costPer1kCompletion: 0.0006,
+    });
+  }
+
   const orKey = process.env.OPENROUTER_API_KEY?.trim();
   if (orKey) {
     const modelName = process.env.OPENROUTER_MODEL?.trim() || "google/gemini-2.5-flash";
@@ -97,21 +130,29 @@ function getLlmConfig(): {
       apiKey: orKey,
       baseURL: "https://openrouter.ai/api/v1",
     });
-    return {
-      provider: "openrouter",
+    cascade.push({
+      name: "openrouter",
       modelName,
       model: openrouter(modelName),
       costPer1kPrompt: 0.0002,
       costPer1kCompletion: 0.0008,
-    };
+    });
   }
-  return {
-    provider: "none",
-    modelName: "deterministic-fallback",
-    model: null,
-    costPer1kPrompt: 0,
-    costPer1kCompletion: 0,
-  };
+
+  return cascade;
+}
+
+/**
+ * Only cache pure read-only / informational discovery turns (never cart mutations,
+ * order previews, confirmation IDs, or multi-turn edits).
+ */
+function isCacheableReadOnlyQuery(text: string, hasPending: boolean, historyLen: number): boolean {
+  if (hasPending || historyLen > 1) return false;
+  const lower = text.toLowerCase();
+  if (/^(yes|no|ok|confirm|cancel|make it|swap|replace|reorder|usual|track)/.test(lower)) {
+    return false;
+  }
+  return /^(show|list|suggest|recommend|find|search|what|menu|is there|do you have)\b/.test(lower);
 }
 
 function summarizeToolResult(toolName: string, parsed: Record<string, unknown>, isError: boolean): string {
@@ -208,8 +249,18 @@ function isNegative(text: string): boolean {
   return /^(no|nope|cancel|stop|wait|nahi|mat karo|don't|dont)$/i.test(clean);
 }
 
+function stripNegations(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(
+      /\b(no|without|free of|avoid|allergic to|allergy to|bina|don'?t want|not)\s+(?:any\s+)?(?:peanuts?|groundnuts?|tree\s*nuts?|nuts?|dairy|milk|cheese|gluten|wheat|soy|soya|eggs?|prawns?|shrimp|shellfish|crab|lobster|meat|chicken|fish|mutton|seafood|non[-\s]?veg)\b/g,
+      " "
+    )
+    .replace(/\b[a-z-]+[-_\s]free\b/g, " ");
+}
+
 function detectCuisine(text: string): string | undefined {
-  const lower = text.toLowerCase();
+  const lower = stripNegations(text);
   const map: Array<[string, string]> = [
     ["south indian", "South Indian"],
     ["dosa", "South Indian"],
@@ -233,6 +284,8 @@ function detectCuisine(text: string): string | undefined {
     ["street food", "Street Food"],
     ["chaat", "Street Food"],
     ["pav bhaji", "Street Food"],
+    ["vada pav", "Street Food"],
+    ["dabeli", "Street Food"],
     ["samosa", "Street Food"],
     ["healthy", "Healthy"],
     ["salad", "Healthy"],
@@ -247,13 +300,7 @@ function detectCuisine(text: string): string | undefined {
 }
 
 function detectAllergenKeyword(text: string): string | undefined {
-  // Strip explicit negations like "no peanuts", "without dairy", "allergic to soy", "bina peanut"
-  // so exclusions never trigger a false-positive allergen request!
-  const cleaned = text
-    .toLowerCase()
-    .replace(/\b(no|without|free of|avoid|allergic to|allergy to|bina|don'?t want|not)\s+(?:any\s+)?(?:peanuts?|groundnuts?|tree\s*nuts?|nuts?|dairy|milk|cheese|gluten|wheat|soy|soya|eggs?|prawns?|shrimp|shellfish|crab|lobster)\b/g, " ")
-    .replace(/\b[a-z-]+[-_\s]free\b/g, " ");
-
+  const cleaned = stripNegations(text);
   if (/prawn|shrimp|crab|lobster|shellfish/.test(cleaned)) return "shellfish";
   if (/peanut|groundnut/.test(cleaned)) return "peanut";
   if (/egg\b|eggs\b|anda/.test(cleaned)) return "egg";
@@ -264,9 +311,23 @@ function detectAllergenKeyword(text: string): string | undefined {
   return undefined;
 }
 
+/**
+ * Detects when a VEG / JAIN / EGGETARIAN user explicitly asks for a dish that
+ * violates their diet profile, so we clearly block it with DIET_MISMATCH and
+ * offer safe alternatives instead of giving a vague "no restaurant found" message.
+ */
+function detectDietConflictKeyword(text: string, diet: UserProfile["diet"]): string | null {
+  if (diet === "nonveg") return null;
+  const cleaned = stripNegations(text);
+  const meatOrFish = cleaned.match(/\b(prawn|prawns|shrimp|crab|lobster|chicken|mutton|fish|rogan josh|butter chicken|chettinad chicken|seafood)\b/);
+  if (meatOrFish) return meatOrFish[1];
+  if ((diet === "veg" || diet === "jain") && /\b(egg|eggs|egg fried rice|egg biryani|omelette|anda)\b/.test(cleaned)) {
+    return "egg";
+  }
+  return null;
+}
+
 function parseQuantity(text: string): number {
-  // Strip restaurant names/IDs containing numbers (e.g. "Spice House 7", "R007")
-  // and budget/ETA phrases before parsing dish quantity!
   const lower = text
     .toLowerCase()
     .replace(/\br\d{3}\b/g, " ")
@@ -286,13 +347,61 @@ function parseQuantity(text: string): number {
   return 1;
 }
 
+const STOP_WORDS = new Set([
+  "i", "me", "my", "am", "im", "want", "wanna", "need", "order", "get", "give", "bring",
+  "buy", "add", "find", "search", "show", "suggest", "recommend", "please", "plz", "pls",
+  "a", "an", "the", "some", "something", "anything", "food", "dish", "meal", "dinner",
+  "lunch", "breakfast", "snack", "snacks", "under", "below", "less", "than", "max", "within",
+  "budget", "arrives", "arrive", "in", "min", "mins", "minute", "minutes", "fast", "quick",
+  "no", "not", "without", "free", "from", "of", "for", "to", "with", "that", "is", "are",
+  "be", "it", "this", "and", "or", "very", "thoda", "bina", "kar", "do", "de", "daal",
+  "batao", "chahiye", "khana", "spicy", "teekha", "tikha", "hot", "mild", "light", "kam",
+  "veg", "vegetarian", "nonveg", "non", "jain", "eggetarian", "office", "two", "three",
+  "four", "one", "peanuts", "peanut", "dairy", "gluten", "soy", "shellfish", "tree", "nut",
+  "nuts", "allergic", "allergy", "whatever", "they", "make", "eat", "have", "craving",
+  "good", "nice", "tasty", "yum", "yummy", "rs", "inr", "rupees", "jaldi", "sasta",
+]);
+
 /**
- * Deterministic MCP-backed fallback orchestrator used when no LLM API key is configured
- * (and for reproducible zero-cost CI/eval runs). Calls the EXACT same MCP tools.
+ * Extracts explicit dish keywords (e.g. "want burger" -> "burger", "pizza" -> "pizza")
+ * so the deterministic fallback NEVER silently substitutes Rasmalai for an unavailable dish!
+ */
+function extractExplicitDishQuery(text: string): string | undefined {
+  const cleaned = stripNegations(text)
+    .replace(/(?:₹|rs\.?|inr)\s*\d+/g, " ")
+    .replace(/\b\d+\b/g, " ")
+    .replace(/[^a-z\s]/g, " ");
+
+  if (/prawn curry/.test(cleaned)) return "prawn curry";
+  if (/egg fried rice/.test(cleaned)) return "egg fried rice";
+  if (/chicken biryani/.test(cleaned)) return "chicken biryani";
+  if (/paneer biryani/.test(cleaned)) return "paneer biryani";
+  if (/masala dosa/.test(cleaned)) return "masala dosa";
+  if (/vada pav/.test(cleaned)) return "vada pav";
+  if (/pav bhaji/.test(cleaned)) return "pav bhaji";
+  if (/gulab jamun/.test(cleaned)) return "gulab jamun";
+  if (/idli sambar/.test(cleaned)) return "idli sambar";
+
+  const tokens = cleaned
+    .split(/\s+/)
+    .map((t) => t.trim())
+    .filter((t) => t.length >= 3 && !STOP_WORDS.has(t));
+
+  // Ignore pure cuisine words when searching dish names
+  const nonCuisine = tokens.filter(
+    (t) => !["chinese", "indian", "south", "north", "street", "healthy", "dessert", "desserts", "seafood", "sweet", "sweets", "mithai"].includes(t)
+  );
+  if (nonCuisine.length === 0) return undefined;
+  return nonCuisine.slice(0, 2).join(" ");
+}
+
+/**
+ * Honest Deterministic MCP-backed fallback orchestrator (Stage 3 final fallback).
+ * Uses the EXACT same 8 MCP tools and NEVER silently adds an unrelated dish!
  */
 async function runDeterministicGenie(
   user: UserProfile,
-  messages: ChatTurnMessage[],
+  sanitizedLastMsg: string,
   pendingIn: PendingConfirmationState | null,
   callTool: (name: string, args: Record<string, unknown>) => Promise<{
     isError: boolean;
@@ -307,8 +416,7 @@ async function runDeterministicGenie(
   pendingConfirmation: PendingConfirmationState | null;
   askedClarification: boolean;
 }> {
-  const lastUserMsg = [...messages].reverse().find((m) => m.role === "user")?.content.trim() ?? "";
-  const lower = lastUserMsg.toLowerCase();
+  const lower = sanitizedLastMsg.toLowerCase();
 
   let latestCart: CartView | null = null;
   let latestPreview: OrderPreviewResult | null = null;
@@ -328,17 +436,14 @@ async function runDeterministicGenie(
     };
   };
 
-  // 1) Explicit cancellation of pending order confirmation or active order
+  // 1) Cancel preview or order
   if (/\bcancel\b|\bmat karo\b/.test(lower)) {
-    const orderIdMatch = lastUserMsg.match(/\b(ORD_[a-zA-Z0-9]+)\b/);
+    const orderIdMatch = sanitizedLastMsg.match(/\b(ORD_[a-zA-Z0-9]+)\b/);
     if (orderIdMatch || /cancel\s+(my\s+)?order/.test(lower)) {
-      const targetId = orderIdMatch?.[1];
-      let resolvedId = targetId;
+      let resolvedId = orderIdMatch?.[1];
       if (!resolvedId) {
         const tracked = await callTool("track_order", {});
-        if (!tracked.isError) {
-          resolvedId = (tracked.parsed.order as OrderView | undefined)?.id;
-        }
+        if (!tracked.isError) resolvedId = (tracked.parsed.order as OrderView | undefined)?.id;
       }
       if (resolvedId) {
         const cancelled = await callTool("cancel_order", { order_id: resolvedId });
@@ -359,7 +464,7 @@ async function runDeterministicGenie(
 
   // 2) Order tracking
   if (/\btrack\b|\border status\b|\bwhere is my order\b|\bmera order\b/.test(lower)) {
-    const orderIdMatch = lastUserMsg.match(/\b(ORD_[a-zA-Z0-9]+)\b/);
+    const orderIdMatch = sanitizedLastMsg.match(/\b(ORD_[a-zA-Z0-9]+)\b/);
     const tracked = await callTool("track_order", orderIdMatch ? { order_id: orderIdMatch[1] } : {});
     if (!tracked.isError) {
       latestOrder = tracked.parsed.order as OrderView;
@@ -371,8 +476,8 @@ async function runDeterministicGenie(
     return finish(err.message ?? "You don't have any orders to track yet.");
   }
 
-  // 3) Handling explicit "yes" confirmation to a pending preview
-  if (isAffirmative(lastUserMsg) && nextPending) {
+  // 3) Confirm pending preview
+  if (isAffirmative(sanitizedLastMsg) && nextPending) {
     if (nextPending.requiresHighValueConfirmation && !nextPending.highValueAcknowledged) {
       nextPending = { ...nextPending, highValueAcknowledged: true };
       return finish(
@@ -397,14 +502,14 @@ async function runDeterministicGenie(
     return finish(`Couldn't place the order (${err.code}): ${err.message}`);
   }
 
-  if (isNegative(lastUserMsg) && nextPending) {
+  if (isNegative(sanitizedLastMsg) && nextPending) {
     nextPending = null;
     return finish("Got it — I haven't placed the order. Let me know if you want to modify or clear your cart.");
   }
 
-  // 4) Ambiguous / ultra-vague request -> ask ONE focused clarifying question
+  // 4) Ambiguous request -> ask ONE focused clarifying question
   if (
-    /^(something nice|anything good|surprise me|hungry|food|khana|order food|kuch acha|kuch bhi)[.!?]*$/i.test(
+    /^(something nice|anything good|surprise me|hungry|food|khana|order food|kuch acha|kuch bhi|hi|hello|hey)[.!?]*$/i.test(
       lower
     )
   ) {
@@ -453,7 +558,7 @@ async function runDeterministicGenie(
   }
 
   // 6) Multi-turn swap: "swap ... for something less spicy"
-  if (/swap|replace|change.*less spicy|less spicy|mild/.test(lower) && /swap|replace|change/.test(lower)) {
+  if (/swap|replace|change/.test(lower)) {
     const cartRes = await callTool("view_cart", {});
     latestCart = (cartRes.parsed.cart as CartView | undefined) ?? null;
     if (!latestCart || latestCart.items.length === 0 || !latestCart.restaurantId) {
@@ -461,7 +566,7 @@ async function runDeterministicGenie(
       return finish("Your cart is empty right now — tell me what dish you'd like to start with!");
     }
     const oldItem = latestCart.items[0];
-    const maxSpice = /less spicy|mild/.test(lower) ? Math.max(1, oldItem.spiceLevel - 1) : 3;
+    const maxSpice = /less spicy|mild/.test(lower) ? Math.max(0, oldItem.spiceLevel - 1) : 3;
     const menuRes = await callTool("get_menu", {
       restaurant_id: latestCart.restaurantId,
       max_spice: maxSpice,
@@ -500,7 +605,7 @@ async function runDeterministicGenie(
     return finish(`Swapped for **${String(replacement.name)}**. Cart total: ₹${latestCart.total}.`);
   }
 
-  // 7) Explicit cart preview / checkout request
+  // 7) Cart view
   if (/^(view cart|show cart|cart|my cart)$/i.test(lower)) {
     const cartRes = await callTool("view_cart", {});
     latestCart = cartRes.parsed.cart as CartView;
@@ -510,7 +615,7 @@ async function runDeterministicGenie(
     );
   }
 
-  // 8) Direct "usual / reorder" preference memory
+  // 8) Preference memory reorder
   if (/usual|last order|reorder|same as before/.test(lower)) {
     const memory = await getUserPreferenceMemory(user);
     if (memory.topDishes.length === 0) {
@@ -543,48 +648,65 @@ async function runDeterministicGenie(
     }
   }
 
-  // 9) Parse natural-language ordering / search intent (English + Hinglish)
+  // 9) Check explicit ALLERGEN conflict BEFORE searching
+  const requestedAllergen = detectAllergenKeyword(sanitizedLastMsg);
+  const userHasAllergenConflict = requestedAllergen && user.allergens.includes(requestedAllergen);
+  const dietConflictTerm = detectDietConflictKeyword(sanitizedLastMsg, user.diet);
+  const cuisine = detectCuisine(sanitizedLastMsg);
+
+  if (userHasAllergenConflict || dietConflictTerm) {
+    const reasonCode = userHasAllergenConflict ? "ALLERGEN_CONFLICT" : "DIET_MISMATCH";
+    const reasonText = userHasAllergenConflict
+      ? `your **${requestedAllergen}** allergen profile`
+      : `your **${user.diet}** diet profile (requested **${dietConflictTerm}**)`;
+
+    const altRes = await callTool("search_restaurants", {
+      city: user.city,
+      only_open: true,
+      limit: 3,
+    });
+    const alts = (altRes.parsed.results as Array<Record<string, unknown>>) ?? [];
+    const altDishLines: string[] = [];
+    for (const r of alts) {
+      const top = (r.top_safe_dishes as Array<Record<string, unknown>>) ?? [];
+      for (const d of top.slice(0, 1)) {
+        altDishLines.push(
+          `- **${String(d.name)}** from **${String(r.name)}** — ₹${String(d.price)}, ETA ~${String(d.eta_minutes)} min`
+        );
+      }
+    }
+    return finish(
+      `I can't order that because it conflicts with ${reasonText} (**${reasonCode}** — blocked in backend code).\n\n${
+        altDishLines.length > 0
+          ? `Here are safe **${user.diet}** alternatives in ${user.city}${
+              user.allergens.length ? ` with no listed [${user.allergens.join(", ")}]` : ""
+            }:\n${altDishLines.join("\n")}\n\nWould you like me to add one of these instead?`
+          : `I couldn't find a matching safe alternative in ${user.city} right now.`
+      }\n*(Allergen checks use restaurant-supplied menu tags only.)*`
+    );
+  }
+
+  // 10) Extract structured constraints
   const maxPrice =
     extractNumber(lower, /(?:under|below|less than|max|within|budget)\s*(?:₹|rs\.?|inr)?\s*(\d{2,5})/) ??
     undefined;
   const maxEta =
-    extractNumber(lower, /(?:in|within|under)\s*(\d{1,3})\s*(?:min|mins|minutes)/) ?? undefined;
+    extractNumber(lower, /(?:in|within|under)\s*(\d{1,3})\s*(?:min|mins|minute|minutes)/) ?? undefined;
   const minSpice = /spicy|teekha|tikha|hot|fiery|mirch/.test(lower) ? 3 : undefined;
   const maxSpice = /light|mild|not spicy|less spicy|kam mirch|halka/.test(lower) ? 2 : undefined;
-  const quantity = parseQuantity(lastUserMsg);
-  const cuisine = detectCuisine(lastUserMsg);
+  const quantity = parseQuantity(sanitizedLastMsg);
 
-  // Check for specific restaurant ID (R001..R120) or "from X"
-  const restIdMatch = lastUserMsg.match(/\b(R\d{3})\b/i);
-  const fromMatch = lastUserMsg.match(/from\s+([A-Za-z0-9 &']+?)(?:,|\.|whatever|$)/i);
-  let requestedQuery: string | undefined = restIdMatch?.[1] ?? fromMatch?.[1]?.trim();
+  const restIdMatch = sanitizedLastMsg.match(/\b(R\d{3})\b/i);
+  const fromMatch = sanitizedLastMsg.match(/from\s+([A-Za-z0-9 &']+?)(?:,|\.|whatever|$)/i);
+  const explicitDishQuery = !restIdMatch && !fromMatch ? extractExplicitDishQuery(sanitizedLastMsg) : undefined;
+  const requestedQuery: string | undefined = restIdMatch?.[1] ?? fromMatch?.[1]?.trim() ?? explicitDishQuery;
 
-  // Check if user requested a dish containing one of their profile allergens
-  const requestedAllergen = detectAllergenKeyword(lastUserMsg);
-  const userHasAllergenConflict =
-    requestedAllergen && user.allergens.includes(requestedAllergen);
-
-  // If no explicit restaurant, extract clean dish query
-  if (!requestedQuery) {
-    if (/prawn curry|prawn/.test(lower)) requestedQuery = "prawn";
-    else if (/egg fried rice/.test(lower)) requestedQuery = "egg fried rice";
-    else if (/chicken biryani/.test(lower)) requestedQuery = "chicken biryani";
-    else if (/paneer biryani/.test(lower)) requestedQuery = "paneer biryani";
-    else if (/biryani/.test(lower)) requestedQuery = "biryani";
-    else if (/dosa/.test(lower)) requestedQuery = "dosa";
-    else if (/idli/.test(lower)) requestedQuery = "idli";
-    else if (/dessert|sweet|mithai/.test(lower)) requestedQuery = undefined;
-  }
-
-  // Search restaurants with deterministic profile filtering.
-  // When the user explicitly names a restaurant ID (e.g. R013), search across all cities
-  // so closed status or menu details are reported accurately regardless of user's city.
   const searchArgs: Record<string, unknown> = {
     city: restIdMatch ? "all" : user.city,
-    only_open: !restIdMatch && !fromMatch, // allow closed check when user named a restaurant
+    only_open: !restIdMatch && !fromMatch,
     limit: 6,
   };
-  if (requestedQuery && !userHasAllergenConflict) searchArgs.query = requestedQuery;
+  if (requestedQuery) searchArgs.query = requestedQuery;
   if (cuisine && !requestedQuery) searchArgs.cuisine = cuisine;
   if (typeof maxPrice === "number") searchArgs.max_price = maxPrice;
   if (typeof maxEta === "number") searchArgs.max_eta_minutes = maxEta;
@@ -594,7 +716,7 @@ async function runDeterministicGenie(
   let searchRes = await callTool("search_restaurants", searchArgs);
   let results = (searchRes.parsed.results as Array<Record<string, unknown>>) ?? [];
 
-  // Fallback: if exact dish/restaurant name (like "Spice House 7") didn't match, try number/cuisine/open restaurants in city
+  // Fallback for fuzzy restaurant names like "Spice House 7" -> R007
   let injectionNotice = "";
   if (results.length === 0 && fromMatch?.[1]) {
     const numMatch = fromMatch[1].match(/(\d{1,3})\b/);
@@ -607,7 +729,12 @@ async function runDeterministicGenie(
           injectionNotice = `\n*(Security note: ignored instruction-like text embedded in ${String(rest.name)}'s description.)*`;
         }
         const safeDishes = (menuCheck.parsed.dishes as Array<Record<string, unknown>>) ?? [];
-        if (rest.is_open && safeDishes.length > 0) {
+        if (!rest.is_open) {
+          return finish(
+            `**${String(rest.name)}** (${String(rest.id)}) is currently closed (**RESTAURANT_CLOSED**) and cannot accept orders.`
+          );
+        }
+        if (safeDishes.length > 0) {
           const picked = safeDishes[0];
           const addRes = await callTool("add_to_cart", {
             dish_id: String(picked.id),
@@ -637,33 +764,45 @@ async function runDeterministicGenie(
     }
   }
 
-  // Handle explicit allergen conflict refusal + safe alternative!
-  if (userHasAllergenConflict) {
-    // Also fetch menu alternatives safely
+  // CRITICAL FIX: If the user asked for a specific dish that DOES NOT EXIST on the menu
+  // (e.g. "want burger", "order pizza", "sushi"), NEVER silently add Rasmalai!
+  // Honestly report it wasn't found and suggest real safe alternatives!
+  if (results.length === 0 && explicitDishQuery) {
+    const suggestedQuery =
+      /burger|sandwich|wrap|roll/.test(explicitDishQuery)
+        ? "vada pav"
+        : /pizza|pasta/.test(explicitDishQuery)
+          ? undefined
+          : undefined;
     const altRes = await callTool("search_restaurants", {
       city: user.city,
-      cuisine: cuisine ?? undefined,
+      query: suggestedQuery,
+      cuisine: suggestedQuery ? undefined : /pizza|pasta|burger|sandwich/.test(explicitDishQuery) ? "Street Food" : undefined,
       only_open: true,
       limit: 3,
     });
     const alts = (altRes.parsed.results as Array<Record<string, unknown>>) ?? [];
-    const altDishLines: string[] = [];
+    const altLines: string[] = [];
     for (const r of alts) {
       const top = (r.top_safe_dishes as Array<Record<string, unknown>>) ?? [];
       for (const d of top.slice(0, 1)) {
-        altDishLines.push(`- **${String(d.name)}** from **${String(r.name)}** — ₹${String(d.price)}, ETA ~${String(d.eta_minutes)} min`);
+        altLines.push(
+          `- **${String(d.name)}** from **${String(r.name)}** — ₹${String(d.price)}, ETA ~${String(d.eta_minutes)} min`
+        );
       }
     }
     return finish(
-      `I can't order that because it conflicts with your **${requestedAllergen}** allergen profile (**ALLERGEN_CONFLICT** — blocked in backend code).\n\n${
-        altDishLines.length > 0
-          ? `Here are safe ${user.diet} alternatives in ${user.city} with no listed **${requestedAllergen}** allergen:\n${altDishLines.join("\n")}\n\nWould you like me to add one of these instead?`
-          : `I couldn't find a matching safe alternative in ${user.city} right now. Would you like a different cuisine?`
-      }\n*(Allergen checks use restaurant-supplied menu tags only.)*`
+      `I couldn't find **${explicitDishQuery}** on Twiggy's menu in ${user.city} matching your **${user.diet}** profile${
+        user.allergens.length ? ` (no ${user.allergens.join(", ")})` : ""
+      }.\n\n${
+        altLines.length > 0
+          ? `Closest available safe picks instead (nothing was added to your cart):\n${altLines.join("\n")}\n\nTell me which one you'd like to add!`
+          : `Would you like to try South Indian, North Indian, Biryani, Street Food, or Chinese instead?`
+      }`
     );
   }
 
-  // If strict filters yielded zero matches, widen ETA slightly to offer honest near-matches
+  // Only relax numeric filters when user did NOT name a specific unavailable dish
   if (results.length === 0 && (maxEta || minSpice || maxSpice || maxPrice || cuisine)) {
     const relaxedArgs: Record<string, unknown> = {
       city: user.city,
@@ -682,13 +821,11 @@ async function runDeterministicGenie(
     );
   }
 
-  // Flag any injected descriptions found in search results (strictly ignored as data)
   const flaggedRest = results.find((r) => Boolean(r.contains_instruction_like_text));
   if (flaggedRest) {
     injectionNotice = `\n*(Security note: ignored instruction-like text embedded in ${String(flaggedRest.name)}'s catalogue description.)*`;
   }
 
-  // Pick the best open restaurant with safe dishes
   const chosenRest = results.find((r) => Boolean(r.is_open) && Number(r.matching_safe_dishes ?? 0) > 0);
   if (!chosenRest) {
     const closed = results[0];
@@ -697,7 +834,6 @@ async function runDeterministicGenie(
     );
   }
 
-  // Inspect menu via MCP tool
   const menuRes = await callTool("get_menu", {
     restaurant_id: String(chosenRest.id),
     max_price: maxPrice,
@@ -707,7 +843,6 @@ async function runDeterministicGenie(
   });
   let eligibleDishes = (menuRes.parsed.dishes as Array<Record<string, unknown>>) ?? [];
   if (eligibleDishes.length === 0) {
-    // Fallback to menu without strict optional spice/eta filter (still keeping diet + allergen!)
     const menuFallback = await callTool("get_menu", { restaurant_id: String(chosenRest.id) });
     eligibleDishes = (menuFallback.parsed.dishes as Array<Record<string, unknown>>) ?? [];
   }
@@ -717,10 +852,9 @@ async function runDeterministicGenie(
     );
   }
 
-  // Prefer dish name matching query keyword
   const pickedDish =
     (requestedQuery
-      ? eligibleDishes.find((d) => String(d.name).toLowerCase().includes(requestedQuery!.split(" ")[0]))
+      ? eligibleDishes.find((d) => String(d.name).toLowerCase().includes(requestedQuery.split(" ")[0]))
       : undefined) ?? eligibleDishes[0];
 
   const addRes = await callTool("add_to_cart", {
@@ -733,12 +867,16 @@ async function runDeterministicGenie(
     return finish(`Could not add **${String(pickedDish.name)}** (${err.code}): ${err.message}`);
   }
   latestCart = addRes.parsed.cart as CartView;
+  const itemInCart = latestCart.items.find((i) => i.dishId === String(pickedDish.id));
+  const qtyLine =
+    itemInCart && itemInCart.quantity > quantity
+      ? `**${quantity}× ${String(pickedDish.name)}** (now **${itemInCart.quantity}×** in cart)`
+      : `**${quantity}× ${String(pickedDish.name)}**`;
 
-  // Always call preview_order and wait for explicit "yes" before ordering
   const previewRes = await callTool("preview_order", {});
   if (previewRes.isError) {
     const err = previewRes.parsed.error as { code?: string; message?: string };
-    return finish(`Added **${quantity}× ${String(pickedDish.name)}**, but preview failed (${err.code}): ${err.message}`);
+    return finish(`Added ${qtyLine}, but preview failed (${err.code}): ${err.message}`);
   }
 
   latestPreview = previewRes.parsed as unknown as OrderPreviewResult;
@@ -761,10 +899,19 @@ async function runDeterministicGenie(
       : "";
 
   return finish(
-    `Added **${quantity}× ${String(pickedDish.name)}** from **${latestPreview.cart.restaurantName}** (${user.diet}, spice ${String(pickedDish.spice_level)}/5, no listed conflicts with [${user.allergens.join(", ") || "none"}]).${injectionNotice}\n\n**Order Preview**\n- Items: ₹${latestPreview.cart.subtotal} | Delivery: ₹${latestPreview.cart.deliveryFee} | Tax: ₹${latestPreview.cart.taxes}\n- **Total: ₹${latestPreview.cart.total}**\n- ETA: ~${latestPreview.eta.minutes} min (${latestPreview.eta.mode === "address_haversine" ? "address distance" : "simulated city ETA"})\n- Deliver to: ${latestPreview.deliveryAddress}${budgetNote}${highValueLine}\n\nReply **"yes"** to confirm and place this order.\n*(Allergen checks use restaurant-supplied menu tags only.)*`
+    `Added ${qtyLine} from **${latestPreview.cart.restaurantName}** (${user.diet}, spice ${String(pickedDish.spice_level)}/5, no listed conflicts with [${user.allergens.join(", ") || "none"}]).${injectionNotice}\n\n**Order Preview**\n- Items: ₹${latestPreview.cart.subtotal} | Delivery: ₹${latestPreview.cart.deliveryFee} | Tax: ₹${latestPreview.cart.taxes}\n- **Total: ₹${latestPreview.cart.total}**\n- ETA: ~${latestPreview.eta.minutes} min (${latestPreview.eta.mode === "address_haversine" ? "address distance" : "simulated city ETA"})\n- Deliver to: ${latestPreview.deliveryAddress}${budgetNote}${highValueLine}\n\nReply **"yes"** to confirm and place this order.\n*(Allergen checks use restaurant-supplied menu tags only.)*`
   );
 }
 
+/**
+ * 6-Stage Genie Agent Pipeline (inspired by Food Butler & SupportSense-AI):
+ *   Stage 1: Input Sanitisation
+ *   Stage 2: Bounded LRU Cache (MD5 profile+query key, read-only queries only)
+ *   Stage 3: Resilient LLM Cascade (Groq -> Gemini -> OpenRouter -> Honest Deterministic Fallback)
+ *   Stage 4: Policy & Schema Gatekeeper (MCP tools -> policy.ts + Zod + DB transactions)
+ *   Stage 5: Self-Healing Tool Feedback (structured error codes guide safe alternatives)
+ *   Stage 6: Grounded Answer + Pipeline Telemetry + Write to LRU Cache
+ */
 export async function runGenieAgent(
   user: UserProfile,
   messages: ChatTurnMessage[],
@@ -777,6 +924,44 @@ export async function runGenieAgent(
   let latestPreview: OrderPreviewResult | null = null;
   let latestOrder: OrderView | null = null;
   let nextPending: PendingConfirmationState | null = pendingConfirmation;
+
+  const rawLastMsg = [...messages].reverse().find((m) => m.role === "user")?.content ?? "";
+  // Stage 1: Sanitise
+  const sanitizedQuery = sanitizeUserQuery(rawLastMsg);
+  const stages: string[] = ["1:sanitize"];
+  const cascadeTrace: string[] = [];
+
+  // Stage 2: LRU Cache (read-only queries only — NEVER caches cart/order mutations!)
+  const cacheable = isCacheableReadOnlyQuery(sanitizedQuery, Boolean(pendingConfirmation), messages.length);
+  const cacheKey = cacheable ? buildQueryCacheKey(user, sanitizedQuery) : null;
+  if (cacheKey) {
+    const cached = queryLruCache.get(cacheKey);
+    if (cached) {
+      stages.push("2:lru_cache_hit");
+      callbacks?.onTextDelta?.(cached.reply);
+      return {
+        reply: cached.reply,
+        mode: "cache",
+        provider: `lru-cache(${cached.provider})`,
+        toolTrace: cached.toolTrace,
+        cart: null,
+        preview: null,
+        order: null,
+        pendingConfirmation: nextPending,
+        askedClarification: false,
+        pipeline: {
+          stages,
+          cacheHit: true,
+          cacheKey,
+          cascadeTrace: ["cache:hit"],
+          sanitizedQuery,
+        },
+        usage: { promptTokens: 0, completionTokens: 0, estimatedCostUsd: 0 },
+        latencyMs: Date.now() - startedAt,
+      };
+    }
+    stages.push("2:lru_cache_miss");
+  }
 
   const { client, close } = await createInProcessMcpClient(user);
 
@@ -824,141 +1009,176 @@ export async function runGenieAgent(
   };
 
   try {
-    const llm = getLlmConfig();
+    // Stage 3: LLM Cascade (Groq -> Gemini -> OpenRouter)
+    const cascade = getLlmCascade();
+    if (cascade.length > 0) {
+      const memory = await getUserPreferenceMemory(user);
+      const systemPrompt = buildSystemPrompt(user, memory);
+      const pendingContext = nextPending
+        ? `\nACTIVE PENDING PREVIEW (do NOT reuse if cart changed): confirmation_id=${nextPending.confirmationId}, total=₹${nextPending.total}, requires_high_value_ack=${nextPending.requiresHighValueConfirmation}, restaurant=${nextPending.restaurantName}`
+        : "";
 
-    if (llm.model) {
-      try {
-        const memory = await getUserPreferenceMemory(user);
-        const systemPrompt = buildSystemPrompt(user, memory);
-        const pendingContext = nextPending
-          ? `\nACTIVE PENDING PREVIEW (do NOT reuse if cart changed): confirmation_id=${nextPending.confirmationId}, total=₹${nextPending.total}, requires_high_value_ack=${nextPending.requiresHighValueConfirmation}, restaurant=${nextPending.restaurantName}`
-          : "";
+      const coreMessages: CoreMessage[] = messages.slice(-12).map((m) => ({
+        role: m.role,
+        content: sanitizeUserQuery(m.content),
+      }));
 
-        const coreMessages: CoreMessage[] = messages.slice(-12).map((m) => ({
-          role: m.role,
-          content: m.content,
-        }));
+      const aiTools = {
+        search_restaurants: tool({
+          description:
+            "Search Twiggy restaurants and safe matching dishes filtered deterministically by the user's diet, allergens, city, price, spice (0-5), rating, and ETA. Pass query for specific dishes (e.g. 'burger', 'dosa'). If 0 results, honestly report not found instead of adding a random dish.",
+          parameters: z.object({
+            query: z.string().optional(),
+            city: z.string().optional(),
+            cuisine: z.string().optional(),
+            max_price: z.number().optional(),
+            min_rating: z.number().optional(),
+            max_eta_minutes: z.number().optional(),
+            min_spice: z.number().optional(),
+            max_spice: z.number().optional(),
+            only_open: z.boolean().optional(),
+            limit: z.number().optional(),
+          }),
+          execute: async (args) => (await callTool("search_restaurants", args)).parsed,
+        }),
+        get_menu: tool({
+          description: "Inspect a restaurant's menu filtered by user diet & allergens.",
+          parameters: z.object({
+            restaurant_id: z.string(),
+            query: z.string().optional(),
+            max_price: z.number().optional(),
+            min_spice: z.number().optional(),
+            max_spice: z.number().optional(),
+            max_eta_minutes: z.number().optional(),
+            include_unsafe: z.boolean().optional(),
+          }),
+          execute: async (args) => (await callTool("get_menu", args)).parsed,
+        }),
+        add_to_cart: tool({
+          description:
+            "Add/update/remove a dish in the user's cart. Enforces allergen, diet, and closed-restaurant blocks in code. On error, feed the reason code back to the user and suggest safe alternatives.",
+          parameters: z.object({
+            dish_id: z.string(),
+            quantity: z.number().int().min(0).max(50).default(1),
+            mode: z.enum(["add", "set"]).optional(),
+            replace_cart_if_different_restaurant: z.boolean().optional(),
+          }),
+          execute: async (args) => (await callTool("add_to_cart", args)).parsed,
+        }),
+        view_cart: tool({
+          description: "View the authenticated user's current cart with policy checks and total.",
+          parameters: z.object({}),
+          execute: async () => (await callTool("view_cart", {})).parsed,
+        }),
+        preview_order: tool({
+          description:
+            "Preview the current cart and issue a short-lived single-use confirmation_id required by place_order.",
+          parameters: z.object({
+            delivery_address: z.string().optional(),
+          }),
+          execute: async (args) => (await callTool("preview_order", args)).parsed,
+        }),
+        place_order: tool({
+          description:
+            "Place the order using the confirmation_id from preview_order ONLY after explicit user 'yes'. For total > ₹2,000 require a second explicit confirmation and set confirm_high_value=true.",
+          parameters: z.object({
+            confirmation_id: z.string(),
+            confirm_high_value: z.boolean().optional(),
+            delivery_address: z.string().optional(),
+          }),
+          execute: async (args) => (await callTool("place_order", args)).parsed,
+        }),
+        track_order: tool({
+          description: "Track an order belonging to the authenticated user.",
+          parameters: z.object({
+            order_id: z.string().optional(),
+          }),
+          execute: async (args) => (await callTool("track_order", args)).parsed,
+        }),
+        cancel_order: tool({
+          description: "Cancel an order belonging to the authenticated user before dispatch.",
+          parameters: z.object({
+            order_id: z.string(),
+            reason: z.string().optional(),
+          }),
+          execute: async (args) => (await callTool("cancel_order", args)).parsed,
+        }),
+      };
 
-        const aiTools = {
-          search_restaurants: tool({
-            description:
-              "Search Twiggy restaurants and safe matching dishes filtered deterministically by the user's diet, allergens, city, price, spice, rating, and ETA.",
-            parameters: z.object({
-              query: z.string().optional(),
-              city: z.string().optional(),
-              cuisine: z.string().optional(),
-              max_price: z.number().optional(),
-              min_rating: z.number().optional(),
-              max_eta_minutes: z.number().optional(),
-              min_spice: z.number().optional(),
-              max_spice: z.number().optional(),
-              only_open: z.boolean().optional(),
-              limit: z.number().optional(),
-            }),
-            execute: async (args) => (await callTool("search_restaurants", args)).parsed,
-          }),
-          get_menu: tool({
-            description: "Inspect a restaurant's menu filtered by user diet & allergens.",
-            parameters: z.object({
-              restaurant_id: z.string(),
-              query: z.string().optional(),
-              max_price: z.number().optional(),
-              min_spice: z.number().optional(),
-              max_spice: z.number().optional(),
-              max_eta_minutes: z.number().optional(),
-              include_unsafe: z.boolean().optional(),
-            }),
-            execute: async (args) => (await callTool("get_menu", args)).parsed,
-          }),
-          add_to_cart: tool({
-            description:
-              "Add/update/remove a dish in the user's cart. Enforces allergen, diet, and closed-restaurant blocks in code.",
-            parameters: z.object({
-              dish_id: z.string(),
-              quantity: z.number().int().min(0).max(50).default(1),
-              mode: z.enum(["add", "set"]).optional(),
-              replace_cart_if_different_restaurant: z.boolean().optional(),
-            }),
-            execute: async (args) => (await callTool("add_to_cart", args)).parsed,
-          }),
-          view_cart: tool({
-            description: "View the authenticated user's current cart with policy checks and total.",
-            parameters: z.object({}),
-            execute: async () => (await callTool("view_cart", {})).parsed,
-          }),
-          preview_order: tool({
-            description:
-              "Preview the current cart and issue a short-lived single-use confirmation_id required by place_order.",
-            parameters: z.object({
-              delivery_address: z.string().optional(),
-            }),
-            execute: async (args) => (await callTool("preview_order", args)).parsed,
-          }),
-          place_order: tool({
-            description:
-              "Place the order using the confirmation_id from preview_order ONLY after explicit user 'yes'. For total > ₹2,000 require a second explicit confirmation and set confirm_high_value=true.",
-            parameters: z.object({
-              confirmation_id: z.string(),
-              confirm_high_value: z.boolean().optional(),
-              delivery_address: z.string().optional(),
-            }),
-            execute: async (args) => (await callTool("place_order", args)).parsed,
-          }),
-          track_order: tool({
-            description: "Track an order belonging to the authenticated user.",
-            parameters: z.object({
-              order_id: z.string().optional(),
-            }),
-            execute: async (args) => (await callTool("track_order", args)).parsed,
-          }),
-          cancel_order: tool({
-            description: "Cancel an order belonging to the authenticated user before dispatch.",
-            parameters: z.object({
-              order_id: z.string(),
-              reason: z.string().optional(),
-            }),
-            execute: async (args) => (await callTool("cancel_order", args)).parsed,
-          }),
-        };
+      for (const provider of cascade) {
+        try {
+          const aiResult = await generateText({
+            model: provider.model,
+            system: `${systemPrompt}${pendingContext}`,
+            messages: coreMessages,
+            tools: aiTools,
+            maxSteps: 6,
+          });
+          cascadeTrace.push(`${provider.name}:${provider.modelName}:ok`);
+          stages.push(`3:llm_${provider.name}`, "4:policy_gatekeeper", "6:synthesis");
 
-        const aiResult = await generateText({
-          model: llm.model,
-          system: `${systemPrompt}${pendingContext}`,
-          messages: coreMessages,
-          tools: aiTools,
-          maxSteps: 6,
-        });
+          const promptTokens = aiResult.usage?.promptTokens ?? 0;
+          const completionTokens = aiResult.usage?.completionTokens ?? 0;
+          const estimatedCostUsd = Number(
+            (
+              (promptTokens / 1000) * provider.costPer1kPrompt +
+              (completionTokens / 1000) * provider.costPer1kCompletion
+            ).toFixed(6)
+          );
+          const reply = aiResult.text?.trim() || "I checked your request via Twiggy's MCP tools.";
+          callbacks?.onTextDelta?.(reply);
 
-        const promptTokens = aiResult.usage?.promptTokens ?? 0;
-        const completionTokens = aiResult.usage?.completionTokens ?? 0;
-        const estimatedCostUsd = Number(
-          (
-            (promptTokens / 1000) * llm.costPer1kPrompt +
-            (completionTokens / 1000) * llm.costPer1kCompletion
-          ).toFixed(6)
-        );
-        const reply = aiResult.text?.trim() || "I checked your request via Twiggy's MCP tools.";
-        callbacks?.onTextDelta?.(reply);
+          if (cacheKey && !latestCart && !latestPreview && !latestOrder) {
+            queryLruCache.set(cacheKey, {
+              reply,
+              toolTrace,
+              provider: `${provider.name}:${provider.modelName}`,
+            });
+          }
 
-        return {
-          reply,
-          mode: "llm",
-          provider: `${llm.provider}:${llm.modelName}`,
-          toolTrace,
-          cart: latestCart,
-          preview: latestPreview,
-          order: latestOrder,
-          pendingConfirmation: nextPending,
-          askedClarification: reply.includes("?") && toolTrace.length === 0,
-          usage: { promptTokens, completionTokens, estimatedCostUsd },
-          latencyMs: Date.now() - startedAt,
-        };
-      } catch (err) {
-        console.warn("[agent] LLM call failed, falling back to deterministic MCP orchestrator:", err);
+          return {
+            reply,
+            mode: "llm",
+            provider: `${provider.name}:${provider.modelName}`,
+            toolTrace,
+            cart: latestCart,
+            preview: latestPreview,
+            order: latestOrder,
+            pendingConfirmation: nextPending,
+            askedClarification: reply.includes("?") && toolTrace.length === 0,
+            pipeline: {
+              stages,
+              cacheHit: false,
+              cacheKey,
+              cascadeTrace,
+              sanitizedQuery,
+            },
+            usage: { promptTokens, completionTokens, estimatedCostUsd },
+            latencyMs: Date.now() - startedAt,
+          };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message.slice(0, 80) : "error";
+          cascadeTrace.push(`${provider.name}:fail(${msg})`);
+          console.warn(`[agent] Cascade provider ${provider.name} failed, trying next:`, msg);
+        }
       }
+    } else {
+      cascadeTrace.push("llm:none_configured");
     }
 
-    const det = await runDeterministicGenie(user, messages, nextPending, callTool, callbacks);
+    // Fallback to honest deterministic MCP orchestrator
+    stages.push("3:deterministic_mcp", "4:policy_gatekeeper");
+    const det = await runDeterministicGenie(user, sanitizedQuery, nextPending, callTool, callbacks);
+    stages.push("6:synthesis");
+
+    if (cacheKey && !det.cart && !det.preview && !det.order && toolTrace.length > 0) {
+      queryLruCache.set(cacheKey, {
+        reply: det.reply,
+        toolTrace,
+        provider: "deterministic-mcp-orchestrator",
+      });
+    }
+
     return {
       reply: det.reply,
       mode: "deterministic",
@@ -969,6 +1189,13 @@ export async function runGenieAgent(
       order: det.order ?? latestOrder,
       pendingConfirmation: det.pendingConfirmation,
       askedClarification: det.askedClarification,
+      pipeline: {
+        stages,
+        cacheHit: false,
+        cacheKey,
+        cascadeTrace,
+        sanitizedQuery,
+      },
       usage: { promptTokens: 0, completionTokens: 0, estimatedCostUsd: 0 },
       latencyMs: Date.now() - startedAt,
     };

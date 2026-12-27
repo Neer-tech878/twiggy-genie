@@ -1,11 +1,48 @@
 # Twiggy Genie — Architecture
 
-## 1. Overview
+## 1. Overview & 6-Stage Agent Pipeline
 
 Twiggy Genie is a single deployable **Next.js (App Router, TypeScript)** application exposing:
 1. **Twiggy Commerce API** (`/api/restaurants`, `/api/cart`, `/api/orders`, `/api/orders/[id]/stream`, `/api/auth/*`, `/api/eval/token`)
 2. **Remote Streamable HTTP MCP Server** (`/mcp`) built with the official `@modelcontextprotocol/sdk` (`WebStandardStreamableHTTPServerTransport`, stateless mode for serverless reliability)
-3. **Genie Web App** (`/`) with streaming chat, collapsible tool-call trace, live cart, SSE order tracking, voice input/output (Web Speech API), preference memory, and time-of-day suggestions.
+3. **Genie Web App** (`/`) with streaming chat, collapsible tool-call trace, live pipeline stage badges, live cart, SSE order tracking, voice input/output (Web Speech API), preference memory, and time-of-day suggestions.
+
+### Genie 6-Stage Token-Efficient Orchestration Pipeline
+Inspired by production multi-provider agent architectures (bounded LRU cache + provider cascade + deterministic gatekeeper):
+
+```text
+  [ User Natural-Language Query (English / Hinglish) ]
+                          │
+                          ▼
+             ┌─────────────────────────┐
+             │ Stage 1: Sanitisation   │  strip control chars, normalize whitespace, cap 500 chars
+             └────────────┬────────────┘
+                          │
+                          ▼
+             ┌─────────────────────────┐
+             │ Stage 2: LRU Cache      │────[ Hit: read-only ]──► Instant Reply (0 LLM tokens)
+             │ MD5(profile + query)    │    (cart/orders NEVER cached)
+             └────────────┬────────────┘
+                          │ (Miss)
+                          ▼
+             ┌─────────────────────────┐
+             │ Stage 3: LLM Cascade    │  Groq (llama-3.3-70b) → Gemini (2.5-flash)
+             │ Auto-failover on 429/err│  → OpenRouter → Honest Deterministic Fallback
+             └────────────┬────────────┘
+                          │ (Typed MCP Tool Call)
+                          ▼
+             ┌─────────────────────────┐
+             │ Stage 4: Policy &       │◄── Self-healing retry loop:
+             │ Schema Gatekeeper       │    DIET_MISMATCH / ALLERGEN_CONFLICT /
+             │ (Zod + policy.ts + DB)  │    RESTAURANT_CLOSED → safe alternatives
+             └────────────┬────────────┘
+                          │
+                          ▼
+             ┌─────────────────────────┐
+             │ Stage 5: Grounded Reply │  Facts, ETA mode, policy reason codes,
+             │ + Pipeline Telemetry    │  stage trace & optional LRU write-back
+             └─────────────────────────┘
+```
 
 Both external MCP clients (Claude Desktop, Cursor, MCP Inspector, automated evaluator) and Twiggy's own Genie agent invoke the **exact same 8 MCP tools**, backed by a **single deterministic Commerce & Policy layer**.
 
